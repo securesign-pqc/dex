@@ -279,6 +279,74 @@ func TestPassword(t *testing.T) {
 	}
 }
 
+// Attempts to retrieve a single password by email.
+func TestGetPassword(t *testing.T) {
+	logger := newLogger(t)
+	s := memory.New(logger)
+
+	client := newAPI(t, s, logger)
+	defer client.Close()
+
+	ctx := t.Context()
+
+	email := "test@example.com"
+	p := api.Password{
+		Email: email,
+		// bcrypt hash of the value "test1" with cost 10
+		Hash:     []byte("$2a$10$XVMN/Fid.Ks4CXgzo8fpR.iU1khOMsP5g9xQeXuBm1wXjRX8pjUtO"),
+		Username: "test",
+		UserId:   "test123",
+		Groups:   []string{"admins", "developers"},
+	}
+
+	if _, err := client.CreatePassword(ctx, &api.CreatePasswordReq{Password: &p}); err != nil {
+		t.Fatalf("Unable to create password: %v", err)
+	}
+
+	getResp, err := client.GetPassword(ctx, &api.GetPasswordReq{Email: email})
+	if err != nil {
+		t.Fatalf("Unable to get password: %v", err)
+	}
+	if getResp.NotFound {
+		t.Fatal("GetPassword returned not found for an existing email")
+	}
+	if getResp.Password == nil {
+		t.Fatal("GetPassword returned no password for an existing email")
+	}
+	if getResp.Password.Email != p.Email {
+		t.Fatalf("GetPassword returned the wrong email. Expected %s retrieved %s", p.Email, getResp.Password.Email)
+	}
+	if getResp.Password.Username != p.Username {
+		t.Fatalf("GetPassword returned the wrong username. Expected %s retrieved %s", p.Username, getResp.Password.Username)
+	}
+	if getResp.Password.UserId != p.UserId {
+		t.Fatalf("GetPassword returned the wrong user ID. Expected %s retrieved %s", p.UserId, getResp.Password.UserId)
+	}
+	if !slices.Equal(getResp.Password.Groups, p.Groups) {
+		t.Fatalf("GetPassword failed to return groups. Expected %v retrieved %v", p.Groups, getResp.Password.Groups)
+	}
+	if getResp.Password.Hash != nil {
+		t.Fatalf("GetPassword returned the password hash. Expected none retrieved %v", getResp.Password.Hash)
+	}
+
+	// A lookup for an email that does not exist reports not_found instead of an error.
+	notFoundResp, err := client.GetPassword(ctx, &api.GetPasswordReq{Email: "missing@example.com"})
+	if err != nil {
+		t.Fatalf("Unable to get password: %v", err)
+	}
+	if !notFoundResp.NotFound {
+		t.Fatalf("Expected not found response for get password with a missing email. expected %t, found %t", true, notFoundResp.NotFound)
+	}
+	if notFoundResp.Password != nil {
+		t.Fatalf("GetPassword returned a password for a missing email. Expected none retrieved %v", notFoundResp.Password)
+	}
+
+	// An empty email is rejected.
+	if _, err := client.GetPassword(ctx, &api.GetPasswordReq{}); err == nil {
+		t.Fatal("GetPassword accepted an empty email")
+	}
+}
+
 // Attempts to list and revoke an existing refresh token.
 func TestRefreshToken(t *testing.T) {
 	logger := newLogger(t)
@@ -1615,13 +1683,13 @@ func TestDeleteUserIdentity(t *testing.T) {
 
 	// Create identity + session + offline sessions + refresh token.
 	if err := s.CreateUserIdentity(ctx, storage.UserIdentity{
-		UserID: "user1", ConnectorID: "conn1",
+		UserID: "user1", ConnectorID: "local",
 		Claims: storage.Claims{Email: "test@test.com"}, CreatedAt: now, LastLogin: now,
 	}); err != nil {
 		t.Fatalf("create user identity: %v", err)
 	}
 	if err := s.CreateAuthSession(ctx, storage.AuthSession{
-		UserID: "user1", ConnectorID: "conn1", ID: "n", Secret: "n",
+		UserID: "user1", ConnectorID: "local", ID: "n", Secret: "n",
 		ClientStates: map[string]*storage.ClientAuthState{}, CreatedAt: now, LastActivity: now,
 		AbsoluteExpiry: now.Add(time.Hour), IdleExpiry: now.Add(time.Hour),
 	}); err != nil {
@@ -1629,14 +1697,14 @@ func TestDeleteUserIdentity(t *testing.T) {
 	}
 	refreshID := storage.NewID()
 	if err := s.CreateRefresh(ctx, storage.RefreshToken{
-		ID: refreshID, Token: "tok", Nonce: "n", ClientID: "c1", ConnectorID: "conn1",
+		ID: refreshID, Token: "tok", Nonce: "n", ClientID: "c1", ConnectorID: "local",
 		Scopes: []string{"openid"}, CreatedAt: now, LastUsed: now,
 		Claims: storage.Claims{UserID: "user1", Email: "test@test.com"},
 	}); err != nil {
 		t.Fatalf("create refresh: %v", err)
 	}
 	if err := s.CreateOfflineSessions(ctx, storage.OfflineSessions{
-		UserID: "user1", ConnID: "conn1",
+		UserID: "user1", ConnID: "local",
 		Refresh: map[string]*storage.RefreshTokenRef{
 			"c1": {ID: refreshID, ClientID: "c1", CreatedAt: now, LastUsed: now},
 		},
@@ -1652,7 +1720,7 @@ func TestDeleteUserIdentity(t *testing.T) {
 
 	// Delete identity (cascading).
 	resp, err := client.DeleteUserIdentity(ctx, &api.DeleteUserIdentityReq{
-		UserId: "user1", ConnectorId: "conn1",
+		UserId: "user1", ConnectorId: "local",
 	})
 	if err != nil {
 		t.Fatalf("delete user identity: %v", err)
@@ -1662,7 +1730,7 @@ func TestDeleteUserIdentity(t *testing.T) {
 	}
 
 	// Verify everything is deleted.
-	if _, err := s.GetUserIdentity(ctx, "user1", "conn1"); err == nil {
+	if _, err := s.GetUserIdentity(ctx, "user1", "local"); err == nil {
 		t.Error("expected user identity to be deleted")
 	}
 	if _, err := s.GetAuthSession(ctx, "n"); err == nil {
@@ -1671,7 +1739,7 @@ func TestDeleteUserIdentity(t *testing.T) {
 	if _, err := s.GetRefresh(ctx, refreshID); err == nil {
 		t.Error("expected refresh token to be deleted")
 	}
-	if _, err := s.GetOfflineSessions(ctx, "user1", "conn1"); err == nil {
+	if _, err := s.GetOfflineSessions(ctx, "user1", "local"); err == nil {
 		t.Error("expected offline sessions to be deleted")
 	}
 	if _, err := s.GetPassword(ctx, "test@test.com"); err == nil {
@@ -1680,7 +1748,7 @@ func TestDeleteUserIdentity(t *testing.T) {
 
 	// Not found case.
 	resp, err = client.DeleteUserIdentity(ctx, &api.DeleteUserIdentityReq{
-		UserId: "user1", ConnectorId: "conn1",
+		UserId: "user1", ConnectorId: "local",
 	})
 	if err != nil {
 		t.Fatalf("delete user identity: %v", err)

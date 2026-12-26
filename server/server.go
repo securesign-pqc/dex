@@ -6,10 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"sync/atomic"
 	"time"
 
-	"github.com/gorilla/mux"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
@@ -100,7 +98,7 @@ func newServer(ctx context.Context, c Config) (*Server, error) {
 
 	s := &Server{
 		issuerURL: rc.issuerURL,
-		storage:   newKeyCacher(c.Storage, rc.now),
+		storage:   c.Storage,
 		templates: rc.templates,
 		logger:    c.Logger,
 	}
@@ -159,8 +157,7 @@ func newServer(ctx context.Context, c Config) (*Server, error) {
 		s.logger.InfoContext(ctx, "sessions feature flag is enabled")
 	}
 
-	r := mux.NewRouter().SkipClean(true).UseEncodedPath()
-	r.NotFoundHandler = http.NotFoundHandler()
+	r := http.NewServeMux()
 	s.mount(router.New(router.Config{
 		Router:       r,
 		IssuerPath:   s.issuerURL.Path,
@@ -170,11 +167,14 @@ func newServer(ctx context.Context, c Config) (*Server, error) {
 		RealIP:       router.ParseRealIP(c.RealIPHeader, c.TrustedRealIPCIDRs),
 		CORSOrigins:  c.AllowedOrigins,
 		CORSHeaders:  c.AllowedHeaders,
+		MethodNotAllowed: func(w http.ResponseWriter, r *http.Request) {
+			s.renderError(r, w, http.StatusMethodNotAllowed, authflow.ErrMsgMethodNotAllowed)
+		},
 	}), c, rc)
 	s.mux = r
 
 	c.Signer.Start(ctx)
-	s.startGarbageCollection(ctx, value(c.GCFrequency, 5*time.Minute), rc.now)
+	s.startGarbageCollection(ctx, value(c.GCFrequency, 5*time.Minute), value(c.GCBusyFrequency, 30*time.Second), rc.now)
 
 	return s, nil
 }
@@ -394,58 +394,6 @@ func (s *Server) mount(routes router.Mux, c Config, rc resolvedConfig) {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
-}
-
-// newKeyCacher returns a storage which caches keys so long as the next
-func newKeyCacher(s storage.Storage, now func() time.Time) storage.Storage {
-	if now == nil {
-		now = time.Now
-	}
-	return &keyCacher{Storage: s, now: now}
-}
-
-type keyCacher struct {
-	storage.Storage
-
-	now  func() time.Time
-	keys atomic.Value // Always holds nil or type *storage.Keys.
-}
-
-func (k *keyCacher) GetKeys(ctx context.Context) (storage.Keys, error) {
-	keys, ok := k.keys.Load().(*storage.Keys)
-	if ok && keys != nil && k.now().Before(keys.NextRotation) {
-		return *keys, nil
-	}
-
-	storageKeys, err := k.Storage.GetKeys(ctx)
-	if err != nil {
-		return storageKeys, err
-	}
-
-	if k.now().Before(storageKeys.NextRotation) {
-		k.keys.Store(&storageKeys)
-	}
-	return storageKeys, nil
-}
-
-func (s *Server) startGarbageCollection(ctx context.Context, frequency time.Duration, now func() time.Time) {
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(frequency):
-				if r, err := s.storage.GarbageCollect(ctx, now()); err != nil {
-					s.logger.ErrorContext(ctx, "garbage collection failed", "err", err)
-				} else if !r.IsEmpty() {
-					s.logger.InfoContext(ctx, "garbage collection run, delete auth",
-						"requests", r.AuthRequests, "auth_codes", r.AuthCodes,
-						"device_requests", r.DeviceRequests, "device_tokens", r.DeviceTokens,
-						"auth_sessions", r.AuthSessions)
-				}
-			}
-		}
-	}()
 }
 
 // renderError renders a user-facing error page for the non-flow endpoints the

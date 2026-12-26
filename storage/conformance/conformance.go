@@ -54,6 +54,7 @@ func RunTests(t *testing.T, newStorage func(t *testing.T) storage.Storage) {
 		{"OfflineSessionCRUD", testOfflineSessionCRUD},
 		{"ConnectorCRUD", testConnectorCRUD},
 		{"GarbageCollection", testGC},
+		{"GarbageCollectionDue", testGCDue},
 		{"TimezoneSupport", testTimezones},
 		{"DeviceRequestCRUD", testDeviceRequestCRUD},
 		{"DeviceTokenCRUD", testDeviceTokenCRUD},
@@ -316,6 +317,7 @@ func testClientCRUD(t *testing.T, s storage.Storage) {
 		// Explicitly persisted fields: at their zero values they round-trip even
 		// when a backend drops them.
 		BackchannelLogoutURI:   "https://auth.example.com/backchannel-logout",
+		InitiateLoginURI:       "https://auth.example.com/login",
 		PostLogoutRedirectURIs: []string{"https://auth.example.com/"},
 		RefreshTokenLifetime:   storage.RefreshTokenLifetimeSession,
 		ClientCredentialsClaims: &storage.ClientCredentialsClaims{
@@ -375,6 +377,7 @@ func testClientCRUD(t *testing.T, s storage.Storage) {
 		old.RefreshTokenLifetime = storage.RefreshTokenLifetimeStandalone
 		old.GrantTypes = []string{"client_credentials"}
 		old.BackchannelLogoutURI = "https://auth.example.com/logout-2"
+		old.InitiateLoginURI = "https://auth.example.com/login-2"
 		old.ClientCredentialsClaims = &storage.ClientCredentialsClaims{Groups: []string{"operators"}}
 		return old, nil
 	})
@@ -384,6 +387,7 @@ func testClientCRUD(t *testing.T, s storage.Storage) {
 	c1.RefreshTokenLifetime = storage.RefreshTokenLifetimeStandalone
 	c1.GrantTypes = []string{"client_credentials"}
 	c1.BackchannelLogoutURI = "https://auth.example.com/logout-2"
+	c1.InitiateLoginURI = "https://auth.example.com/login-2"
 	c1.ClientCredentialsClaims = &storage.ClientCredentialsClaims{Groups: []string{"operators"}}
 	getAndCompare(id1, c1)
 
@@ -977,6 +981,73 @@ func testKeysCRUD(t *testing.T, s storage.Storage) {
 
 			requireSigningKeyRoundTripUsable(t, got)
 		})
+	}
+}
+
+// testGCDue checks GCResult.Due: the expiry of the GCDueCount-th earliest auth
+// request left after a garbage collection, or zero when fewer are left.
+func testGCDue(t *testing.T, s storage.Storage) {
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	createAuthRequest := func(expiry time.Time) {
+		t.Helper()
+		a := storage.AuthRequest{
+			ID:            storage.NewID(),
+			ClientID:      "foobar",
+			ResponseTypes: []string{"code"},
+			Scopes:        []string{"openid"},
+			RedirectURI:   "https://localhost:80/callback",
+			Expiry:        expiry,
+			AuthTime:      defaultAuthTime,
+			HMACKey:       []byte("hmac_key"),
+		}
+		if err := s.CreateAuthRequest(ctx, a); err != nil {
+			t.Fatalf("failed creating auth request: %v", err)
+		}
+	}
+
+	// One live auth request short of GCDueCount, and expired ones, which do not count.
+	for i := range storage.GCDueCount - 1 {
+		createAuthRequest(now.Add(time.Duration(i+1) * time.Minute))
+	}
+	for i := range 5 {
+		createAuthRequest(now.Add(-time.Duration(i+1) * time.Minute))
+	}
+
+	result, err := s.GarbageCollect(ctx, now)
+	if err != nil {
+		t.Fatalf("garbage collection failed: %v", err)
+	}
+	if result.AuthRequests != 5 {
+		t.Errorf("expected to garbage collect 5 auth requests, got %d", result.AuthRequests)
+	}
+	if !result.Due.IsZero() {
+		t.Errorf("expected no due time with %d live auth requests, got %v", storage.GCDueCount-1, result.Due)
+	}
+
+	// The GCDueCount-th live auth request is the one that expires last.
+	last := now.Add(24 * time.Hour)
+	createAuthRequest(last)
+
+	result, err = s.GarbageCollect(ctx, now)
+	if err != nil {
+		t.Fatalf("garbage collection failed: %v", err)
+	}
+	if !result.Due.Equal(last) {
+		t.Errorf("expected due time %v, got %v", last, result.Due)
+	}
+
+	// The earliest live auth request, expired now, no longer counts.
+	result, err = s.GarbageCollect(ctx, now.Add(90*time.Second))
+	if err != nil {
+		t.Fatalf("garbage collection failed: %v", err)
+	}
+	if result.AuthRequests != 1 {
+		t.Errorf("expected to garbage collect 1 auth request, got %d", result.AuthRequests)
+	}
+	if !result.Due.IsZero() {
+		t.Errorf("expected no due time after the collection, got %v", result.Due)
 	}
 }
 

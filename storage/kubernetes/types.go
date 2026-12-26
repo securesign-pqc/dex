@@ -299,6 +299,8 @@ type Client struct {
 
 	RefreshTokenLifetime string `json:"refreshTokenLifetime,omitempty"`
 
+	InitiateLoginURI string `json:"initiateLoginURI,omitempty"`
+
 	ClientCredentialsClaims *storage.ClientCredentialsClaims `json:"clientCredentialsClaims,omitempty"`
 }
 
@@ -333,6 +335,7 @@ func (cli *client) fromStorageClient(c storage.Client) Client {
 		SSOSharedWith:           c.SSOSharedWith,
 		BackchannelLogoutURI:    c.BackchannelLogoutURI,
 		RefreshTokenLifetime:    c.RefreshTokenLifetime,
+		InitiateLoginURI:        c.InitiateLoginURI,
 		ClientCredentialsClaims: c.ClientCredentialsClaims,
 	}
 }
@@ -353,6 +356,7 @@ func toStorageClient(c Client) storage.Client {
 		SSOSharedWith:           c.SSOSharedWith,
 		BackchannelLogoutURI:    c.BackchannelLogoutURI,
 		RefreshTokenLifetime:    c.RefreshTokenLifetime,
+		InitiateLoginURI:        c.InitiateLoginURI,
 		ClientCredentialsClaims: c.ClientCredentialsClaims,
 	}
 }
@@ -657,8 +661,9 @@ type RefreshToken struct {
 	ClientID string   `json:"clientID"`
 	Scopes   []string `json:"scopes,omitempty"`
 
-	Token         string `json:"token,omitempty"`
-	ObsoleteToken string `json:"obsoleteToken,omitempty"`
+	Token         string                   `json:"token,omitempty"`
+	ObsoleteToken string                   `json:"obsoleteToken,omitempty"`
+	Rotation      *storage.RefreshRotation `json:"rotation,omitempty"`
 
 	Nonce string `json:"nonce,omitempty"`
 
@@ -679,6 +684,7 @@ func toStorageRefreshToken(r RefreshToken) storage.RefreshToken {
 		ID:            r.ObjectMeta.Name,
 		Token:         r.Token,
 		ObsoleteToken: r.ObsoleteToken,
+		Rotation:      r.Rotation,
 		CreatedAt:     r.CreatedAt,
 		LastUsed:      r.LastUsed,
 		ClientID:      r.ClientID,
@@ -702,6 +708,7 @@ func (cli *client) fromStorageRefreshToken(r storage.RefreshToken) RefreshToken 
 		},
 		Token:         r.Token,
 		ObsoleteToken: r.ObsoleteToken,
+		Rotation:      r.Rotation,
 		CreatedAt:     r.CreatedAt,
 		LastUsed:      r.LastUsed,
 		ClientID:      r.ClientID,

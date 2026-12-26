@@ -97,6 +97,18 @@ func (c *conn) GarbageCollect(ctc context.Context, now time.Time) (storage.GCRes
 		result.AuthRequests = n
 	}
 
+	// The expiry of the GCDueCount-th earliest auth request left, if there are
+	// that many.
+	var due time.Time
+	err = c.QueryRow(`select expiry from auth_request order by expiry limit 1 offset $1`, storage.GCDueCount-1).Scan(&due)
+	switch {
+	case err == nil:
+		result.Due = due
+	case errors.Is(err, sql.ErrNoRows):
+	default:
+		return result, fmt.Errorf("gc auth_request due: %v", err)
+	}
+
 	r, err = c.Exec(`delete from auth_code where expiry < $1`, now)
 	if err != nil {
 		return result, fmt.Errorf("gc auth_code: %v", err)
@@ -322,16 +334,16 @@ func (c *conn) CreateRefresh(ctx context.Context, r storage.RefreshToken) error 
 			claims_user_id, claims_username, claims_preferred_username,
 			claims_email, claims_email_verified, claims_groups,
 			connector_id, connector_data,
-			token, obsolete_token, created_at, last_used
+			token, obsolete_token, created_at, last_used, rotation
 		)
-		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16);
+		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17);
 	`,
 		r.ID, r.ClientID, encoder(r.Scopes), r.Nonce,
 		r.Claims.UserID, r.Claims.Username, r.Claims.PreferredUsername,
 		r.Claims.Email, r.Claims.EmailVerified,
 		encoder(r.Claims.Groups),
 		r.ConnectorID, r.ConnectorData,
-		r.Token, r.ObsoleteToken, r.CreatedAt, r.LastUsed,
+		r.Token, r.ObsoleteToken, r.CreatedAt, r.LastUsed, encoder(r.Rotation),
 	)
 	if err != nil {
 		if c.alreadyExistsCheck(err) {
@@ -344,7 +356,13 @@ func (c *conn) CreateRefresh(ctx context.Context, r storage.RefreshToken) error 
 
 func (c *conn) UpdateRefreshToken(ctx context.Context, id string, updater func(old storage.RefreshToken) (storage.RefreshToken, error)) error {
 	return c.ExecTx(func(tx *trans) error {
-		r, err := getRefresh(ctx, tx, id)
+		query := selectRefresh
+		// MySQL's default isolation permits two readers to see the same
+		// unreserved row. Serialize the read with the following update.
+		if c.flavor == &flavorMySQL {
+			query += " FOR UPDATE"
+		}
+		r, err := scanRefresh(tx.QueryRow(query, id))
 		if err != nil {
 			return err
 		}
@@ -366,18 +384,19 @@ func (c *conn) UpdateRefreshToken(ctx context.Context, id string, updater func(o
 				connector_id = $10,
 				connector_data = $11,
 				token = $12,
-                obsolete_token = $13,
+				obsolete_token = $13,
 				created_at = $14,
-				last_used = $15
+				last_used = $15,
+				rotation = $16
 			where
-				id = $16
+				id = $17
 		`,
 			r.ClientID, encoder(r.Scopes), r.Nonce,
 			r.Claims.UserID, r.Claims.Username, r.Claims.PreferredUsername,
 			r.Claims.Email, r.Claims.EmailVerified,
 			encoder(r.Claims.Groups),
 			r.ConnectorID, r.ConnectorData,
-			r.Token, r.ObsoleteToken, r.CreatedAt, r.LastUsed, id,
+			r.Token, r.ObsoleteToken, r.CreatedAt, r.LastUsed, encoder(r.Rotation), id,
 		)
 		if err != nil {
 			return fmt.Errorf("update refresh token: %v", err)
@@ -387,21 +406,18 @@ func (c *conn) UpdateRefreshToken(ctx context.Context, id string, updater func(o
 }
 
 func (c *conn) GetRefresh(ctx context.Context, id string) (storage.RefreshToken, error) {
-	return getRefresh(ctx, c, id)
+	return scanRefresh(c.QueryRow(selectRefresh, id))
 }
 
-func getRefresh(ctx context.Context, q querier, id string) (storage.RefreshToken, error) {
-	return scanRefresh(q.QueryRow(`
+const selectRefresh = `
 		select
 			id, client_id, scopes, nonce,
 			claims_user_id, claims_username, claims_preferred_username,
 			claims_email, claims_email_verified,
 			claims_groups,
 			connector_id, connector_data,
-			token, obsolete_token, created_at, last_used
-		from refresh_token where id = $1;
-	`, id))
-}
+			token, obsolete_token, created_at, last_used, rotation
+		from refresh_token where id = $1`
 
 func (c *conn) ListRefreshTokens(ctx context.Context) ([]storage.RefreshToken, error) {
 	rows, err := c.Query(`
@@ -410,7 +426,7 @@ func (c *conn) ListRefreshTokens(ctx context.Context) ([]storage.RefreshToken, e
 			claims_user_id, claims_username, claims_preferred_username,
 			claims_email, claims_email_verified, claims_groups,
 			connector_id, connector_data,
-			token, obsolete_token, created_at, last_used
+			token, obsolete_token, created_at, last_used, rotation
 		from refresh_token;
 	`)
 	if err != nil {
@@ -433,19 +449,25 @@ func (c *conn) ListRefreshTokens(ctx context.Context) ([]storage.RefreshToken, e
 }
 
 func scanRefresh(s scanner) (r storage.RefreshToken, err error) {
+	var rotation []byte
 	err = s.Scan(
 		&r.ID, &r.ClientID, decoder(&r.Scopes), &r.Nonce,
 		&r.Claims.UserID, &r.Claims.Username, &r.Claims.PreferredUsername,
 		&r.Claims.Email, &r.Claims.EmailVerified,
 		decoder(&r.Claims.Groups),
 		&r.ConnectorID, &r.ConnectorData,
-		&r.Token, &r.ObsoleteToken, &r.CreatedAt, &r.LastUsed,
+		&r.Token, &r.ObsoleteToken, &r.CreatedAt, &r.LastUsed, &rotation,
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return r, storage.ErrNotFound
 		}
 		return r, fmt.Errorf("scan refresh_token: %v", err)
+	}
+	if rotation != nil {
+		if err := json.Unmarshal(rotation, &r.Rotation); err != nil {
+			return r, fmt.Errorf("decode refresh rotation: %w", err)
+		}
 	}
 	return r, nil
 }
@@ -553,9 +575,10 @@ func (c *conn) UpdateClient(ctx context.Context, id string, updater func(old sto
 				backchannel_logout_uri = $11,
 				refresh_token_lifetime = $12,
 				client_credentials_claims = $13,
-				grant_types = $14
-			where id = $15;
-		`, nc.Secret, encoder(nc.RedirectURIs), encoder(nc.TrustedPeers), nc.Public, nc.Name, nc.LogoURL, encoder(nc.AllowedConnectors), encoder(nc.MFAChain), encoder(nc.PostLogoutRedirectURIs), encoder(nc.SSOSharedWith), nc.BackchannelLogoutURI, nc.RefreshTokenLifetime, encoder(nc.ClientCredentialsClaims), encoder(nc.GrantTypes), id,
+				grant_types = $14,
+				initiate_login_uri = $15
+			where id = $16;
+		`, nc.Secret, encoder(nc.RedirectURIs), encoder(nc.TrustedPeers), nc.Public, nc.Name, nc.LogoURL, encoder(nc.AllowedConnectors), encoder(nc.MFAChain), encoder(nc.PostLogoutRedirectURIs), encoder(nc.SSOSharedWith), nc.BackchannelLogoutURI, nc.RefreshTokenLifetime, encoder(nc.ClientCredentialsClaims), encoder(nc.GrantTypes), nc.InitiateLoginURI, id,
 		)
 		if err != nil {
 			return fmt.Errorf("update client: %v", err)
@@ -567,12 +590,12 @@ func (c *conn) UpdateClient(ctx context.Context, id string, updater func(old sto
 func (c *conn) CreateClient(ctx context.Context, cli storage.Client) error {
 	_, err := c.Exec(`
 		insert into client (
-			id, secret, redirect_uris, trusted_peers, public, name, logo_url, allowed_connectors, mfa_chain, post_logout_redirect_uris, sso_shared_with, backchannel_logout_uri, refresh_token_lifetime, client_credentials_claims, grant_types
+			id, secret, redirect_uris, trusted_peers, public, name, logo_url, allowed_connectors, mfa_chain, post_logout_redirect_uris, sso_shared_with, backchannel_logout_uri, refresh_token_lifetime, client_credentials_claims, grant_types, initiate_login_uri
 		)
-		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15);
+		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16);
 	`,
 		cli.ID, cli.Secret, encoder(cli.RedirectURIs), encoder(cli.TrustedPeers),
-		cli.Public, cli.Name, cli.LogoURL, encoder(cli.AllowedConnectors), encoder(cli.MFAChain), encoder(cli.PostLogoutRedirectURIs), encoder(cli.SSOSharedWith), cli.BackchannelLogoutURI, cli.RefreshTokenLifetime, encoder(cli.ClientCredentialsClaims), encoder(cli.GrantTypes),
+		cli.Public, cli.Name, cli.LogoURL, encoder(cli.AllowedConnectors), encoder(cli.MFAChain), encoder(cli.PostLogoutRedirectURIs), encoder(cli.SSOSharedWith), cli.BackchannelLogoutURI, cli.RefreshTokenLifetime, encoder(cli.ClientCredentialsClaims), encoder(cli.GrantTypes), cli.InitiateLoginURI,
 	)
 	if err != nil {
 		if c.alreadyExistsCheck(err) {
@@ -586,7 +609,7 @@ func (c *conn) CreateClient(ctx context.Context, cli storage.Client) error {
 func getClient(ctx context.Context, q querier, id string) (storage.Client, error) {
 	return scanClient(q.QueryRow(`
 		select
-			id, secret, redirect_uris, trusted_peers, public, name, logo_url, allowed_connectors, mfa_chain, post_logout_redirect_uris, sso_shared_with, backchannel_logout_uri, refresh_token_lifetime, client_credentials_claims, grant_types
+			id, secret, redirect_uris, trusted_peers, public, name, logo_url, allowed_connectors, mfa_chain, post_logout_redirect_uris, sso_shared_with, backchannel_logout_uri, refresh_token_lifetime, client_credentials_claims, grant_types, initiate_login_uri
 	    from client where id = $1;
 	`, id))
 }
@@ -598,7 +621,7 @@ func (c *conn) GetClient(ctx context.Context, id string) (storage.Client, error)
 func (c *conn) ListClients(ctx context.Context) ([]storage.Client, error) {
 	rows, err := c.Query(`
 		select
-			id, secret, redirect_uris, trusted_peers, public, name, logo_url, allowed_connectors, mfa_chain, post_logout_redirect_uris, sso_shared_with, backchannel_logout_uri, refresh_token_lifetime, client_credentials_claims, grant_types
+			id, secret, redirect_uris, trusted_peers, public, name, logo_url, allowed_connectors, mfa_chain, post_logout_redirect_uris, sso_shared_with, backchannel_logout_uri, refresh_token_lifetime, client_credentials_claims, grant_types, initiate_login_uri
 		from client;
 	`)
 	if err != nil {
@@ -629,7 +652,7 @@ func scanClient(s scanner) (cli storage.Client, err error) {
 	var grantTypes []byte
 	err = s.Scan(
 		&cli.ID, &cli.Secret, decoder(&cli.RedirectURIs), decoder(&cli.TrustedPeers),
-		&cli.Public, &cli.Name, &cli.LogoURL, &allowedConnectors, &mfaChain, &postLogoutRedirectURIs, &ssoSharedWith, &cli.BackchannelLogoutURI, &cli.RefreshTokenLifetime, &clientCredentialsClaims, &grantTypes,
+		&cli.Public, &cli.Name, &cli.LogoURL, &allowedConnectors, &mfaChain, &postLogoutRedirectURIs, &ssoSharedWith, &cli.BackchannelLogoutURI, &cli.RefreshTokenLifetime, &clientCredentialsClaims, &grantTypes, &cli.InitiateLoginURI,
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {
